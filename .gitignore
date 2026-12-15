@@ -1,0 +1,25 @@
+# Datasets & captured images
+Naruto.v1-naruto.yolov8/
+custom_data/
+custom_data_*/
+datasets/
+captures/
+*.zip
+
+# Model weights & exports
+*.pt
+*.onnx
+runs/
+exports/
+
+# Generated evaluation artifacts & local resolved paths
+results/
+configs/data_resolved.yaml
+
+# Python & OS
+__pycache__/
+*.py[cod]
+*.cache
+desktop.ini
+Thumbs.db
+.DS_Store

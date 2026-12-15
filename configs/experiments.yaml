@@ -1,0 +1,106 @@
+common:
+  seed: 42
+  workers: 4
+  amp: true
+  deterministic: true
+  patience: 20
+  save_period: -1
+  plots: true
+
+experiments:
+  v8n_640_baseline:
+    description: "Standard YOLOv8n @ 640 baseline (default YOLO augmentations)"
+    model: yolov8n.pt
+    imgsz: 640
+    epochs: 50
+    batch: 16
+    optimizer: auto
+    hsv_h: 0.015
+    hsv_s: 0.7
+    hsv_v: 0.4
+    degrees: 0.0
+    translate: 0.1
+    scale: 0.5
+    fliplr: 0.5
+    mosaic: 1.0
+    mixup: 0.0
+    erasing: 0.0
+    close_mosaic: 10
+
+  v8n_640_domain_aug:
+    description: "YOLOv8n @ 640 with strong domain-generalization augmentations (recommended)"
+    model: yolov8n.pt
+    imgsz: 640
+    epochs: 80
+    batch: 16
+    optimizer: AdamW
+    lr0: 0.001
+    lrf: 0.01
+    cos_lr: true
+    weight_decay: 0.0005
+    hsv_h: 0.03
+    hsv_s: 0.8
+    hsv_v: 0.6
+    degrees: 15.0
+    translate: 0.2
+    scale: 0.6
+    shear: 3.0
+    perspective: 0.0005
+    fliplr: 0.5
+    flipud: 0.0
+    mosaic: 1.0
+    mixup: 0.15
+    erasing: 0.2
+    close_mosaic: 15
+
+  v8n_320_edge:
+    description: "YOLOv8n @ 320 for TOPST AI-G FPS fallback (NFR-02 / M-01)"
+    model: yolov8n.pt
+    imgsz: 320
+    epochs: 80
+    batch: 32
+    optimizer: AdamW
+    lr0: 0.001
+    lrf: 0.01
+    cos_lr: true
+    weight_decay: 0.0005
+    hsv_h: 0.03
+    hsv_s: 0.8
+    hsv_v: 0.6
+    degrees: 15.0
+    translate: 0.2
+    scale: 0.6
+    shear: 3.0
+    perspective: 0.0005
+    fliplr: 0.5
+    flipud: 0.0
+    mosaic: 1.0
+    mixup: 0.15
+    erasing: 0.2
+    close_mosaic: 15
+
+  v8s_640_domain_aug:
+    description: "YOLOv8s @ 640 capacity comparison with strong domain augmentations"
+    model: yolov8s.pt
+    imgsz: 640
+    epochs: 80
+    batch: 16
+    optimizer: AdamW
+    lr0: 0.001
+    lrf: 0.01
+    cos_lr: true
+    weight_decay: 0.0005
+    hsv_h: 0.03
+    hsv_s: 0.8
+    hsv_v: 0.6
+    degrees: 15.0
+    translate: 0.2
+    scale: 0.6
+    shear: 3.0
+    perspective: 0.0005
+    fliplr: 0.5
+    flipud: 0.0
+    mosaic: 1.0
+    mixup: 0.15
+    erasing: 0.2
+    close_mosaic: 15
