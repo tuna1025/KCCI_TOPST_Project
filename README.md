@@ -43,7 +43,9 @@ python src\check_dataset.py
 - `v8n_640_baseline`: YOLOv8n @ 640 기본 증강 (50 epochs) — 비교 기준선
 - `v8n_640_domain_aug`: YOLOv8n @ 640 강한 도메인 증강 + AdamW + Cosine LR (80 epochs, **추천**)
 - `v8n_320_edge`: YOLOv8n @ 320 강한 도메인 증강 (80 epochs, AI-G FPS 부족 시 대안 M-01)
-- `v8s_640_domain_aug`: YOLOv8s @ 640 강한 도메인 증강 (80 epochs, 모델 크기 대비 성능 비교용)
+- `v8s_640_domain_aug`: YOLOv8s @ 640 강한 도메인 증강 (모델 크기 대비 성능 비교용)
+- `v11n_640_domain_aug`: YOLO11n @ 640 강한 도메인 증강 (YOLO11 경량 백본 비교용)
+- `v5nu_640_domain_aug`: YOLOv5nu @ 640 강한 도메인 증강 (YOLOv5 anchor-free 경량 백본 비교용)
 
 ```powershell
 # 추천: 기본선 vs 도메인 증강 vs 320 엣지 3종 순차 학습 + val/test 자동 평가 + 비교표/차트 생성
@@ -97,16 +99,50 @@ python src\finetune.py --custom-dir custom_data_12cls
 ```
 - 파인튜닝 완료 후 `runs\train\v8n_640_12cls_ft\weights\best.pt`로 웹캠 테스트 및 `export_onnx.py`를 실행하면 됩니다.
 
+### (7) RPi 5 Stage 1 경량 분류기 학습·웹캠 테스트·5종 벤치마크
+```powershell
+# 1) MobileNetV3-Small 단독 학습 + ONNX 변환 (13클래스: 12수인 + none)
+python src\train_mobilenet.py --epochs 25
+
+# 2) Stage 1 MobileNetV3-Small ONNX 단독 웹캠 테스트
+python src\webcam_mobilenet.py --onnx exports\mobilenet\mobilenet_v3_small_224.onnx
+
+# 3) RPi 5 CPU 후보 분류기 5종 일괄 벤치마크 (정확도 + ONNX CPU FPS + 모델 크기)
+python src\benchmark_classifiers.py --epochs 15 --batch 64
+```
+- 벤치마크 출력: `results\benchmark_classifiers\summary.md`, `summary.csv`, `classifier_comparison.png`
+
 ---
 
 ## 4. 주요 학습 결과 요약 (상세 내역: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md))
 
-| 모델 | Split | ImgSz | mAP50 | mAP50-95 | Min Class Recall | 비고 |
-|---|---|---:|---:|---:|---|---|
-| `v8n_640_baseline` | `val` / `test` | 640 | 0.9961 / 1.0000 | 0.9006 / 0.8975 | 0.9651 / 0.9915 | 실환경 웹캠 `horse` 편향 |
-| `v8n_640_domain_aug` | `val` / `test` | 640 | 0.9993 / 1.0000 | 0.8526 / 0.8526 | 0.9762 / 0.9869 | 도메인 일반화 개선 (`hare` 약함) |
-| `v8n_320_edge` | `val` / `test` | 320 | 0.9979 / 0.9999 | 0.8480 / 0.8471 | 0.9651 / 0.9767 | AI-G FPS 부족 시 경량 대안 |
-| **`v8n_640_12cls_ft`** | **`custom_val` / `val` / `test`** | **640** | **1.0000 / 0.9995 / 1.0000** | **0.7773 / 0.8425 / 0.8440** | **0.6866 (`snake`) / 0.9510 / 1.0000** | **12종 웹캠 균등 파인튜닝 (실환경 정상 인식)** |
+### Stage 1: RPi 5 CPU 1차 ROI 분류기 5종 비교 (`224×224`, ONNX CPU 4스레드)
+
+| 모델 | ONNX (MB) | Val Acc | Test Acc | Custom Val Acc | Test Min Recall | ONNX CPU Latency | ONNX CPU FPS | 비고 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`mobilenet_v3_small`** | **5.85** | **100.00%** | 99.85% | **100.00%** | **100.00%** | **1.14 ms** | **878.4** | **RPi 5 최종 채택** |
+| `mobilenet_v3_large` | 16.09 | 99.92% | 100.00% | 100.00% | 100.00% | 1.70 ms | 587.4 | 정확도 우수·연산량 증가 |
+| `shufflenet_v2_x1_0` | 4.86 | 99.85% | 100.00% | 100.00% | 100.00% | 1.48 ms | 673.6 | 차선 경량 후보 |
+| `squeezenet1_1` | 2.80 | 99.77% | 100.00% | 98.33% | 100.00% | 1.29 ms | 774.1 | `custom_val` 소폭 하락 |
+| `resnet18` | 42.65 | 99.92% | 100.00% | 100.00% | 100.00% | 7.11 ms | 140.6 | 크기·지연시간 과다 |
+
+![Stage 1 분류기 5종 비교](docs/images/classifier_comparison.png)
+
+### Stage 2: TOPST AI-G NPU 2차 YOLO 객체 검출기 비교
+
+| 모델 | Split | ImgSz | Weights (MB) | mAP50 | mAP50-95 | Min Class Recall | Total FPS | 비고 |
+|---|---|---:|---:|---:|---:|---|---:|---|
+| `v8n_640_baseline` | `val` / `test` | 640 | 6.21 | 0.9961 / 1.0000 | 0.9006 / 0.8975 | 0.9651 / 0.9915 | 215.5 / 192.7 | 실환경 웹캠 `horse` 편향 |
+| **`v8n_640_domain_aug`** | `val` / `test` | 640 | 6.21 | **0.9993** / 1.0000 | **0.8526 / 0.8526** | **0.9762 / 0.9869** | 181.8 / 174.3 | **최종 백본 채택 (NFR-01 PASS)** |
+| `v8s_640_domain_aug` | `val` / `test` | 640 | 21.48 | 0.9974 / 1.0000 | 0.8478 / 0.8493 | 0.9651 / 1.0000 | 135.0 / 130.6 | 크기·속도 대비 이득 미미 |
+| `v11n_640_domain_aug` | `val` / `test` | 640 | 5.26 | 0.9970 / 1.0000 | 0.8402 / 0.8437 | 0.9630 / 0.9740 | 221.6 / 216.1 | 경량 최신 백본 비교군 |
+| `v5nu_640_domain_aug` | `val` / `test` | 640 | 5.28 | 0.9972 / 1.0000 | 0.8323 / 0.8361 | 0.9651 / 0.9871 | 229.9 / 212.1 | YOLOv5 경량 백본 비교군 |
+| `v8n_320_edge` | `val` / `test` | 320 | 6.18 | 0.9979 / 0.9999 | 0.8480 / 0.8471 | 0.9651 / 0.9767 | **515.3 / 423.1** | AI-G FPS 부족 시 경량 대안 |
+| **`v8n_640_12cls_ft`** | **`custom_val` / `val` / `test`** | **640** | **6.21** | **1.0000 / 0.9995 / 1.0000** | **0.7773 / 0.8425 / 0.8438** | **0.6866 (`snake`) / 0.9510 / 1.0000** | **86.2 / 194.6 / 185.3** | **12종 웹캠 균등 파인튜닝 (실환경 정상 인식)** |
+
+![Stage 2 YOLO 전체 비교](docs/images/overall_comparison.png)
+
+![Stage 2 YOLO 클래스별 Recall 히트맵](docs/images/per_class_recall_heatmap.png)
 
 ## 5. 프로젝트 문서 합격 기준 (NFR)
 - **NFR-01**: 검증 데이터 `mAP50 >= 0.85` **AND** 12종 모든 동작 `Recall >= 0.80`

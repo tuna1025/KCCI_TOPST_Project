@@ -2,7 +2,7 @@
 
 본 문서는 TOPST AI-G 기반 **나루토 인술 대결** 프로젝트에서 YOLOv8 손동작(12종 인술) 인식 모델의 학습, 도메인 일반화, 실환경 웹캠 대응 및 ONNX 변환 과정에서 발생한 문제와 해결 과정을 정리한 트러블슈팅 보고서입니다.
 
-> **참고**: 본 `report` 브랜치에는 학습·평가·파인튜닝·ONNX 내보내기·웹캠 테스트 코드(`src/`, `configs/experiments.yaml`)와 트러블슈팅 보고서를 함께 관리하며, 대용량 데이터셋·수집 이미지·가중치(`.pt`/`.onnx`)·산출물은 `.gitignore`로 제외했습니다.
+> **참고**: 본 `report` 브랜치에는 학습·평가·파인튜닝·벤치마크·ONNX 내보내기·웹캠 테스트 코드(`src/`, `configs/experiments.yaml`), 트러블슈팅 보고서 및 발표용 비교 차트 이미지(`docs/images/`)를 함께 관리하며, 대용량 데이터셋·수집 이미지·가중치(`.pt`/`.onnx`)·산출물(`results/`)은 `.gitignore`로 제외했습니다.
 
 ---
 
@@ -31,6 +31,8 @@
 
 2. **클래스 불균형 (최대 2.77배 ~ 3.43배)**
    - 분할별 불균형 비율이 `train=2.77`, `val=2.52`, `test=3.43`으로 나타났으며, 특히 `hare(218)`, `bird(235)`, `rat(249)`가 다수 클래스인 `tiger(603)`, `snake(501)` 대비 절반 이하입니다.
+
+![12종 클래스별 데이터셋 분포](images/class_distribution.png)
 
 <details>
 <summary>12종 클래스별 데이터셋 분포 (총 6,142장 / Empty 라벨: train 1, val 2, test 1)</summary>
@@ -132,6 +134,51 @@
 
 ---
 
+## 트러블슈팅 4. 2단계 이기종 파이프라인(RPi 5 1차 + TOPST AI-G 2차) 모델 선정 벤치마크
+
+### 1) 아키텍처 개요 및 교차 검증 설계
+- **전체 추론 구조**: `Raspberry Pi 5 (CPU 1차 ROI 분류기)` → `MQTT 프레임/이벤트 전송` → `D3-G` → `TOPST AI-G (NPU 2차 YOLO 객체 검출기)`
+- **이기종 교차 검증 근거**: 1차(RPi 5 CPU, Depthwise-Separable CNN 기반 단일 ROI 분류)와 2차(AI-G NPU, Multi-Scale FPN/PAN 기반 Anchor-Free 객체 검출)가 서로 다른 모델 계열과 입력 구도(손 크롭 224×224 vs 전체 프레임 640×640)를 사용하므로, 배경·조명 변화나 특정 계열의 오인식을 상호 보완할 수 있습니다.
+
+### 2) Stage 1: RPi 5 CPU 1차 ROI 분류기 5종 비교 (`224×224`, 13클래스)
+- **평가 조건**: ImageNet 사전학습 백본, `datasets/mobilenet_crops` (12종 수인 + `none` 배경 클래스 = 13클래스), 동일 학습(`15 epochs`, `batch=64`, GPU 배치 증강), ONNX opset 12 (`1×3×224×224`, ONNX Runtime `CPUExecutionProvider` 4스레드, 15 warmup + 100 timed runs)
+
+| 모델 | Params (M) | ONNX (MB) | Val Acc | Test Acc | Custom Val Acc | Test Macro-F1 (12cls) | Test Min Recall | ONNX CPU Latency | ONNX CPU FPS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`mobilenet_v3_small`** | **1.53** | **5.85** | **100.00%** | 99.85% | **100.00%** | 99.90% | **100.00%** | **1.14 ms** | **878.4** |
+| `mobilenet_v3_large` | 4.22 | 16.09 | 99.92% | 100.00% | 100.00% | 100.00% | 100.00% | 1.70 ms | 587.4 |
+| `shufflenet_v2_x1_0` | 1.27 | 4.86 | 99.85% | 100.00% | 100.00% | 100.00% | 100.00% | 1.48 ms | 673.6 |
+| `squeezenet1_1` | 0.73 | 2.80 | 99.77% | 100.00% | 98.33% | 100.00% | 100.00% | 1.29 ms | 774.1 |
+| `resnet18` | 11.18 | 42.65 | 99.92% | 100.00% | 100.00% | 100.00% | 100.00% | 7.11 ms | 140.6 |
+
+- **PyTorch ↔ ONNX 변환 정합성**: 5개 모델 모두 ONNX 변환 후 Test 정확도 손실 **`+0.00%`** (`mobilenet_v3_small` 최대 로짓 오차 `0.024544`).
+- **선정 근거 (`mobilenet_v3_small`)**:
+  1. **최고 CPU 추론 처리량**: `1.14 ms/crop (878.4 FPS)`로 `resnet18`(7.11 ms, 42.65 MB) 대비 **6.25배**, `mobilenet_v3_large`(1.70 ms) 대비 **1.50배**, `shufflenet_v2_x1_0`(1.48 ms) 대비 **1.30배** 빠릅니다.
+  2. **도메인 일반화 & 경량성**: 실제 웹캠 검증(`custom_val`) **100.00%** 달성(`squeezenet1_1`은 `98.33%`), ONNX 크기 **5.85 MB**로 RPi 5 CPU 상시 동작에 가장 적합합니다(별도 25 epoch 실전 학습본 `train_mobilenet.py` 기준에서도 `test 100.00%`, `custom_val 100.00%`, `5.855 MB` 확인).
+
+![Stage 1 RPi 5 분류기 5종 성능·속도·크기 비교](images/classifier_comparison.png)
+
+### 3) Stage 2: TOPST AI-G NPU 2차 객체 검출기(YOLO 계열) 비교
+- **평가 조건**: 동일 Domain Augmentation(`AdamW`, `cos_lr`, 색·기하·`mixup=0.15`·`erasing=0.2`) 기반 백본 비교(`v8n`, `v8s`, `v11n`, `v5nu`) 및 320px/파인튜닝 변형 포함
+
+| 실험명 (모델) | ImgSz | Weights (MB) | `test` mAP50 | `test` mAP50-95 | `test` F1 | `test` Min Recall | `test` FPS | `val` mAP50 | `val` Min Recall | `val` FPS | NFR-01 |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---|---:|---|
+| **`v8n_640_domain_aug` (YOLOv8n)** | 640 | 6.21 | 1.0000 | **0.8526** | 0.9943 | 0.9869 (`ox`) | 174.3 | **0.9993** | **0.9762 (`ox`)** | 181.8 | **PASS** |
+| `v8s_640_domain_aug` (YOLOv8s, 30ep) | 640 | 21.48 | 1.0000 | 0.8493 | **0.9961** | **1.0000 (`bird`)** | 130.6 | 0.9974 | 0.9651 (`boar`) | 135.0 | **PASS** |
+| `v11n_640_domain_aug` (YOLO11n, 30ep) | 640 | **5.26** | 1.0000 | 0.8437 | 0.9955 | 0.9740 (`boar`) | **216.1** | 0.9970 | 0.9630 (`boar`) | 221.6 | **PASS** |
+| `v5nu_640_domain_aug` (YOLOv5nu, 30ep) | 640 | 5.28 | 1.0000 | 0.8361 | 0.9942 | 0.9871 (`ox`) | 212.1 | 0.9972 | 0.9651 (`boar`) | **229.9** | **PASS** |
+| `v8n_320_edge` (YOLOv8n @ 320) | 320 | 6.18 | 0.9999 | 0.8471 | 0.9955 | 0.9767 (`ox`) | **423.1** | 0.9979 | 0.9651 (`boar`) | **515.3** | **PASS** |
+
+- **선정 근거 (`YOLOv8n` + `v8n_320_edge` 폴백)**:
+  1. `v8s_640_domain_aug`는 파라미터/파일 크기(`21.48 MB`)가 약 3.5배 크고 속도(`130.6 FPS`)가 느린 반면, 경량 계열 대비 `val mAP50 (0.9974)` 등 정확도 이득이 미미합니다.
+  2. `v11n_640_domain_aug`(`5.26 MB`, `216.1 FPS`)와 `v5nu_640_domain_aug`(`5.28 MB`, `212.1 FPS`)도 `test mAP50 1.0000`으로 우수했으나, **`v8n_640_domain_aug`가 `test mAP50-95 (0.8526)` 및 `val Min Recall (0.9762)`에서 가장 안정적**이었고, TOPST AI-G NPU 연산자 호환성이 검증된 YOLOv8n 기반에 `v8n_320_edge`(`423.1 FPS`) 해상도 폴백 경로까지 즉시 확보할 수 있어 최종 채택했습니다.
+
+![Stage 2 YOLO 전체 모델 성능 및 속도 비교](images/overall_comparison.png)
+
+![Stage 2 YOLO 클래스별 Recall 히트맵](images/per_class_recall_heatmap.png)
+
+---
+
 ## 현재 상태 요약 및 향후 계획
 
 - [x] 기존 데이터셋 도메인 과적합·구도 불일치·클래스 불균형 원인 진단 완료
@@ -139,6 +186,8 @@
 - [x] `v8n_640_domain_aug` ONNX 변환 및 180장 보정 이미지 패키징 완료 (NFR-04 PASS)
 - [x] `AUTO-BOX` 12종 웹캠 데이터 수집(각 30장, 총 360장) 및 균등 파인튜닝(`v8n_640_12cls_ft`) 완료
 - [x] 실시간 웹캠(5프레임 확정 필터)에서 12종 전 동작 정상 인식 검증 완료
+- [x] RPi 5 Stage 1 분류기 5종(`mobilenet_v3_small/large`, `shufflenet_v2_x1_0`, `squeezenet1_1`, `resnet18`) ONNX CPU 벤치마크 완료
+- [x] Stage 2 YOLO 백본(`YOLOv8n`, `YOLOv8s`, `YOLO11n`, `YOLOv5nu`) 동일 증강 조건 비교 평가 완료
 - [ ] 다중 인원(다른 팀원) 웹캠 교차 검증 및 필요시 팀원 데이터 추가 보강
 - [ ] 최종 파인튜닝 모델(`v8n_640_12cls_ft`) ONNX 재변환 및 실환경 보정 이미지 패키징
 - [ ] TOPST AI-G 보드 양자화 후 실측 `FPS >= 10` (NFR-02) 및 `mAP50` 감소폭 `<= 0.05` (NFR-04) 검증
