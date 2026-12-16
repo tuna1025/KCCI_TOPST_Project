@@ -179,6 +179,66 @@
 
 ---
 
+## 트러블슈팅 5. TOPST AI-G 초경량 OS 제약 및 2차 검증 SSH 지연 (`3.93s → 1.15s`) 단축
+
+### 1) 현상 및 제약
+- **AI-G 초경량 Yocto Linux 제약**: AI-G 보드(`5.10.223-tcc aarch64`)는 OS 전체 사용량이 `410 MB`인 초경량 Yocto 환경으로, `apt`, `python3`, `gcc`/`g++` 등이 전혀 설치되어 있지 않고 `/usr/bin/tcnnapp` · `libtcndnpu.so.1` · OpenCV 런타임만 존재합니다.
+  - 따라서 RPi 5나 D3-G처럼 보드에서 바로 `apt`/`pip`로 MQTT 브로커·클라이언트를 설치할 수 없으며, AI-G에서 MQTT를 직접 구동하려면 관련 C 라이브러리·바이너리를 PC에서 별도 크로스 컴파일해 이식해야 합니다.
+- **기존 SSH/SCP 호출 구조의 ~3~4초 지연**:
+  - 기본 관제 아키텍처에 따라 D3-G 허브가 SSH로 AI-G의 `tcnnapp`을 호출하도록 연동했으나, 매 추론마다 ① 새 SSH 핸드셰이크(~2.8초), ② 입력 PNG `scp` 전송, ③ 결과 PNG `scp` 회수를 반복해 **총 `3.93초`**(PC 기준 `4.13초`)가 소요되었습니다.
+
+### 2) 해결 조치 (`src/aig_verifier.py`)
+1. **SSH `ControlMaster` 세션 재사용 (인증 유지 + 핸드셰이크 제거)**
+   - D3-G → AI-G 무비밀번호 SSH 키를 등록하고 OpenSSH `ControlMaster=auto` + `ControlPersist=120s`를 적용해, 최초 1회 정상 인증된 암호화 세션을 120초간 재사용하도록 변경했습니다(단절 시 자동 재연결).
+2. **`scp` 왕복 제거 (`/dev/shm` RAM 디스크 + stdout 파싱 + D3-G 로컬 렌더링)**
+   - 입력 이미지는 D3-G 메모리에서 PNG로 인코딩한 뒤 `ssh` 표준입력으로 AI-G RAM 디스크(`/dev/shm/aig_in.png`)에 직접 스트리밍합니다.
+   - `tcnnapp` 결과 PNG를 `scp`로 받아오는 대신 stdout 로그의 검출 좌표·클래스·점수만 파싱하고, D3-G에서 스냅샷 위에 박스를 직접 그려(`/verified/{id}.png`) 대시보드 UI에 표시했습니다.
+
+### 3) 실측 지연 분해 및 잔여 `~1.03s` 병목 원인
+- **D3-G → AI-G 왕복 지연 단축**: **`3,930 ms → avg 1,189.3 ms (min 1,150.0 ms)`**로 **약 3배 이상 단축**되었습니다.
+- **잔여 `~1.15s` 구간 분해**:
+  - `~0.12초`: D3-G PNG 인코딩 + SSH(`/dev/shm`) 전송 + stdout 파싱
+  - **`~1.03초`**: **`tcnnapp` 바이너리 자체의 실행·종료 오버헤드** (`0.47초` 모델 2개 로딩·추론 + `~0.56초` 내부 1초 주기 `SystemResourcesMonitorThread` 종료 대기)
+- 따라서 오픈소스로 공개된 `tc-nn-app` 소스를 직접 수정(모니터링 스레드/미사용 2차 모델 제거 및 상주 데몬화)해 ARM64 크로스 컴파일로 교체하지 않는 한, 기존 `tcnnapp` CLI 호출 방식에서의 하한선은 약 **1초 초중반(`~1.15s`)**임을 실측으로 규명했습니다.
+
+---
+
+## 트러블슈팅 6. TOPST AI-G INT8 실보드 이식 및 실환경 수인 미검출(`BGR↔RGB` · `Letterbox` · `+1` 오프셋) 해결
+
+### 1) 모델 Cut · INT8 양자화 · ARM64 크로스 컴파일
+- `v8n_640_12cls_ft_imgsz640_opset12.onnx`에서 Enlight `ENLIGHT_POST_DETECTOR` 입력용 검출 헤드 6개 텐서(`/model.22/cv3.0~2`, `cv2.0~2`)를 Cut했습니다 (`234 → 209` 노드).
+- 보정(Calibration) 세트는 Roboflow `val` `180장` + 실환경 웹캠(`custom_data_12cls`) `60장` 총 **240장**을 혼합해 구성했으며, `EnlightSDK/converter.py`에서 **전체 `218/218` 레이어 100% NPU 호환(비호환 `0`개)**을 확인했습니다.
+- `quantizer.py`(INT8) → `compiler.py` (`num_class=12`, `CONF=0.45`, `IOU=0.5`) → ARM64 크로스 컴파일(`aarch64-none-linux-gnu-gcc`)을 거쳐 `net.so` (`3.83 MiB` / `4,013,328 B`) · `quantized_network.bin` (`3.06 MiB` / `3,203,456 B`)을 생성해 AI-G 보드(`/home/root/naruto_12cls_quantized/`)에 배포했습니다.
+
+### 2) 실보드 추론 시 현상
+- RPi 5 1차 분류기(`MobileNetV3-Small`)에서는 실환경 웹캠 수인(`rat`, `hare`, `boar`, `monkey`, `dog`)이 `0.79~0.97` 신뢰도로 정상 검출되었으나, 동일 프레임을 AI-G `tcnnapp`으로 2차 검증하면 대부분 **`0 object is detected` (`None`)**로 반환되어 `NPU 기각` 처리되는 현상이 발생했습니다.
+
+### 3) 원인 분석 (4단계 교차 디버깅)
+기각된 동일 웹캠 스냅샷(`hare`, `640×480`)을 4개 환경에서 동일 이미지로 교차 검증해 원인을 분리했습니다:
+
+| 검증 환경 | 검출 클래스 | 신뢰도 | 비고 |
+|---|---|---:|---|
+| PC PyTorch FP32 (`v8n_640_12cls_ft`) | `hare` | `82.1%` | 정상 검출 |
+| PC ONNX FP32 (`v8n_640_12cls_ft`) | `hare` | `82.7%` | 정상 검출 |
+| Enlight INT8 시뮬레이터 (`--enable-letterbox`) | `hare` (`4`) | **`79.38%`** | INT8 양자화 모델 자체 정상 |
+| AI-G 실보드 `tcnnapp -i file` (수정 전) | 미검출 (`None`) | `0.00%` | **입력 전처리 불일치** |
+
+양자화 자체(`79.38%`)는 정상이었으며, 원인은 **`tcnnapp -i file`의 3가지 전·후처리 불일치**였습니다:
+1. **색상 채널 순서 불일치 (`BGR` vs `RGB`)**: `tcnnapp -i file`은 PNG를 OpenCV(`BGR`)로 읽어 색 변환 없이 `RGB`로 학습·양자화된 NPU 모델에 그대로 입력해 R↔B 채널이 뒤바뀌면서 실환경 손·피부색 특징이 붕괴됨.
+2. **종횡비 왜곡 (`Letterbox` 미적용)**: `converter.py --enable-letterbox`로 변환된 모델에 `640×480` 웹캠 영상을 패딩 없이 단순 리사이즈(Stretch)해 입력함.
+3. **클래스 인덱스 `+1` 오프셋**: Enlight 후처리 코드(`yolo_detector.c` 1299행)가 `ret_obj->cls = r1->cls[i] + 1; // + 1 for background`를 적용해 출력 ID가 `1~12`(`1=bird` … `5=hare` … `12=tiger`)로 밀려 나옴.
+
+### 4) 해결 방안 및 3보드 통합 E2E 검증 결과
+- **전처리·파싱 정합화 (`src/aig_verifier.py`)**:
+  1. `encode_png_bytes()`에서 입력 이미지를 **`640×640` 비율 유지 Letterbox(`114` 패딩)** 후 **`BGR → RGB` 채널 스왑**해 PNG로 전송(보드의 OpenCV `imread` 결과가 정확한 `RGB`가 되도록 맞춤).
+  2. `parse_tcnnapp_output()`에서 `cls_idx = raw_cls - 1`로 보정하고, `hub.py`의 `_save_verified_image()`에서 Letterbox 역변환 좌표를 원본 `640×480` 위에 그리도록 수정.
+- **실보드 재검증 결과 (`PASS`)**:
+  - 기존에 미검출(`0.00%`)이던 동일 `hare` 웹캠 스냅샷 재검증 시 **`stage2_class='hare'` (`raw_class=5 → 4`), `score=79.38%` (`79.3755%`, Enlight 시뮬레이터와 소수점 4자리 일치), `confirmed=True`, `elapsed_ms=1,161.3 ms`** 달성.
+- **RPi 5 → D3-G → AI-G 3보드 실시간 E2E 연동 확인**:
+  - RPi 5(`10.10.16.82`, 인터넷/게이트웨이 미연결 오프라인 환경)에서는 기존 설치된 `OpenCV DNN` 백엔드로 `mobilenet_v3_small_224.onnx`를 구동해 CPU 단독 **`4.64 ms (215.3 FPS)`**(동일 PyTorch CPU `17.10 ms / 58.5 FPS` 대비 약 3.7배 빠름) 및 D3-G 대시보드(`10.10.16.119:8080`) 기준 사건 전달 지연 `10.6 ms` 실시간 연동을 확인했습니다.
+
+---
+
 ## 현재 상태 요약 및 향후 계획
 
 - [x] 기존 데이터셋 도메인 과적합·구도 불일치·클래스 불균형 원인 진단 완료
@@ -188,6 +248,7 @@
 - [x] 실시간 웹캠(5프레임 확정 필터)에서 12종 전 동작 정상 인식 검증 완료
 - [x] RPi 5 Stage 1 분류기 5종(`mobilenet_v3_small/large`, `shufflenet_v2_x1_0`, `squeezenet1_1`, `resnet18`) ONNX CPU 벤치마크 완료
 - [x] Stage 2 YOLO 백본(`YOLOv8n`, `YOLOv8s`, `YOLO11n`, `YOLOv5nu`) 동일 증강 조건 비교 평가 완료
+- [x] 최종 파인튜닝 모델(`v8n_640_12cls_ft`) ONNX 변환·6-출력 Cut·240장 보정 이미지 기반 INT8 양자화·ARM64 `net.so` 빌드 및 AI-G 실보드 배포·추론 검증 완료
+- [x] RPi 5(1차 `OpenCV DNN`) → D3-G(`ControlMaster` + `BGR→RGB`/`Letterbox` 정합) → AI-G(2차 NPU) 3보드 실시간 E2E 연동 테스트 완료
 - [ ] 다중 인원(다른 팀원) 웹캠 교차 검증 및 필요시 팀원 데이터 추가 보강
-- [ ] 최종 파인튜닝 모델(`v8n_640_12cls_ft`) ONNX 재변환 및 실환경 보정 이미지 패키징
-- [ ] TOPST AI-G 보드 양자화 후 실측 `FPS >= 10` (NFR-02) 및 `mAP50` 감소폭 `<= 0.05` (NFR-04) 검증
+- [ ] 1:1 인술 대전 게임 로직·전용 UI 최종 통합 및 AI-G `NPU` 정량 `mAP50` 감소폭(`<= 0.05`, NFR-04) / 필요 시 `tc-nn-app` 상주 서버 최적화 검토
